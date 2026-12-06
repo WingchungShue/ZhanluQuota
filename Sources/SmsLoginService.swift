@@ -290,7 +290,11 @@ enum SmsLoginService {
             rawBody: sendBody)
         guard let code = resp["code"] as? Int, code == 200,
               let data = resp["data"] as? [String: Any], let key = data["key"] as? String else {
-            throw SmsError.badResponse("get-or-create 失败: \(String(describing: resp).prefix(300))")
+            // 诊断：把签名输入与输出打到错误里，便于 PC 端对拍定位
+            throw SmsError.badResponse(
+                "get-or-create 失败: \(String(describing: resp).prefix(200)) | "
+                + "ts=\(ts) nonce=\(nonce) digest=\(digest) sig=\(String(sig.prefix(32)))... | "
+                + "body=\(bodyJson.prefix(160))")
         }
         return key
     }

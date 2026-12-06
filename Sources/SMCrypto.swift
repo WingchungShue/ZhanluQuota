@@ -128,16 +128,18 @@ enum SM2 {
         }
         let num = p2.y.modSub(p1.y, modulus: p)
         let den = p2.x.modSub(p1.x, modulus: p)
-        return thirdPoint(p1, lam: num.modMul(den.modInversePrime(p), modulus: p))
+        return thirdPoint(p1, lam: num.modMul(den.modInversePrime(p), modulus: p), otherX: p2.x)
     }
 
-    /// 过 p1、斜率 lam 的直线与曲线的第三交点（y 取反后返回）
-    private static func thirdPoint(_ p1: Point, lam: U256) -> Point {
+    /// 点加/倍点的结果点：x3 = λ² - x1 - x2；y3 = λ(x1-x3) - y1（标准公式，不取反）
+    /// 一般加法：x2 = p2.x；倍点：x2 = p1.x。调用方已算好 λ，这里按 p1/p2 入参。
+    private static func thirdPoint(_ p1: Point, lam: U256, otherX: U256? = nil) -> Point {
         let lam2 = lam.modMul(lam, modulus: p)
-        let x3 = lam2.modSub(p1.x, modulus: p).modSub(p1.x, modulus: p)
+        let x2 = otherX ?? p1.x
+        let x3 = lam2.modSub(p1.x, modulus: p).modSub(x2, modulus: p)
         let y3 = lam.modMul(p1.x.modSub(x3, modulus: p), modulus: p)
             .modSub(p1.y, modulus: p)
-        return Point(x: x3, y: U256.zero.modSub(y3, modulus: p), inf: false)
+        return Point(x: x3, y: y3, inf: false)
     }
 
     private static func scalarMul(_ point: Point, _ k: U256) -> Point {

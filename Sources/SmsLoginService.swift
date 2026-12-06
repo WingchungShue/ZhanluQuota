@@ -115,32 +115,32 @@ enum SmsLoginService {
         return Data(base64Encoded: clean) ?? Data()
     }
 
-    /// X.509 SubjectPublicKeyInfo（SPKI，即 PEM 头 PUBLIC KEY 的 DER）→ RSA 公钥裸模数/指数 DER
-    /// SecKeyCreateWithData 的 RSA 公钥格式 = PKCS#1（DER 序列 SEQUENCE(modulus, exponent)）
-    /// 我们手里的 base64 是 SPKI，需要剥掉外层 AlgorithmIdentifier
+    /// X.509 SPKI → PKCS#1 DER（SecKeyCreateWithData 的 RSA 公钥要求 PKCS#1）
+    /// 结构：SEQUENCE { SEQUENCE(alg) BIT STRING { 00 || PKCS#1 } }
+    /// 长度字段支持多字节形式（0x82 后跟 2 字节）——首版 bug 就在这
     static func spkiToPKCS1(_ spki: Data) -> Data {
-        // SPKI: SEQUENCE { SEQUENCE(oid) BIT STRING(pkcs1) }
-        var data = spki
-        // 读外层 SEQUENCE 长度
-        func readTLV(_ d: Data, _ offset: inout Int) -> (tag: UInt8, content: Data) {
-            let tag = d[offset]; offset += 1
-            var len = Int(d[offset]); offset += 1
-            if len & 0x80 != 0 {
-                let n = len & 0x7f
-                len = 0
-                for _ in 0..<n { len = len << 8 | Int(d[offset]); offset += 1 }
-            }
-            return (tag, d.subdata(in: offset..<offset+len))
+        func parseLen(_ d: Data, _ off: inout Int) -> Int {
+            let b = d[off]; off += 1
+            if b & 0x80 == 0 { return Int(b) }
+            let n = Int(b & 0x7f)
+            var v = 0
+            for _ in 0..<n { v = (v << 8) | Int(d[off]); off += 1 }
+            return v
         }
         var off = 0
-        let outer = readTLV(data, &off)         // 外层 SEQUENCE
-        _ = outer
-        var off2 = off
-        let alg = readTLV(data, &off2)          // AlgorithmIdentifier（跳过）
-        _ = alg
-        let bitstr = readTLV(data, &off2)       // BIT STRING
-        // BIT STRING 第一个字节是未用位数（0）
-        return bitstr.content.dropFirst()
+        guard spki[off] == 0x30 else { return Data() }   // 外层 SEQUENCE tag
+        off += 1
+        _ = parseLen(spki, &off)                    // 外层 SEQUENCE 长度
+        guard spki[off] == 0x30 else { return Data() }   // alg tag 0x30
+        off += 1
+        let algLen = parseLen(spki, &off)
+        off += algLen                               // 跳过 AlgorithmIdentifier
+        guard spki[off] == 0x03 else { return Data() }   // BIT STRING
+        off += 1
+        let bsLen = parseLen(spki, &off)
+        let unused = Int(spki[off]); off += 1       // 未用位数（应为 0）
+        guard unused == 0 else { return Data() }
+        return spki.subdata(in: off..<off+bsLen-1)  // PKCS#1 SEQUENCE
     }
 
     // MARK: AES-128-ECB + PKCS7 解密（CommonCrypto）

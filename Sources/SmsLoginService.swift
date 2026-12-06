@@ -54,12 +54,13 @@ enum SmsLoginService {
 
     // MARK: 低层 HTTPS POST（每次新连接，与 PC _mobile_api 一致）
     static func api(_ path: String, body: [String: Any]? = nil,
-                    extraHeaders: [String: String] = [:]) async throws -> [String: Any] {
+                    extraHeaders: [String: String] = [:], rawBody: Data? = nil) async throws -> [String: Any] {
         guard let url = URL(string: "https://\(SmsConstants.host)\(path)") else {
             throw SmsError.badResponse("URL 构造失败")
         }
         var req = URLRequest(url: url, timeoutInterval: 30)
-        req.httpMethod = body == nil ? "GET" : "POST"
+        let hasBody = body != nil || rawBody != nil
+        req.httpMethod = hasBody ? "POST" : "GET"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(SmsConstants.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("zhanlu_ide", forHTTPHeaderField: "plugin_type")
@@ -67,7 +68,9 @@ enum SmsLoginService {
         req.setValue(UUID().uuidString, forHTTPHeaderField: "request")
         req.setValue("*/*", forHTTPHeaderField: "accept")
         for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        if let b = body {
+        if let rb = rawBody {
+            req.httpBody = rb        // PC 同款原始串（含空格），签名与发送逐字节一致
+        } else if let b = body {
             req.httpBody = try JSONSerialization.data(withJSONObject: b)
         }
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -267,16 +270,23 @@ enum SmsLoginService {
     static func getOrCreate(_ cred: SmsCredential, org: String, team: String) async throws -> String {
         let bodyObj: [String: Any] = ["email": cred.email, "organization": org, "team": team]
         let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
-        let bodyJson = String(data: bodyData, encoding: .utf8) ?? "{}"
-        // 关键：与 PC 一致，中文不转义（ensure_ascii=False）→ 重新组 JSON 串
-        let bodyUnescaped = bodyJson
+        var bodyJson = String(data: bodyData, encoding: .utf8) ?? "{}"
+        // PC json.dumps(ensure_ascii=False) 默认分隔符是 ", " 和 ": "（带空格）！
+        // msg 里的 body 串必须与 PC 逐字节一致，否则 SM3 不同 → 签名 401
+        if bodyJson.contains("\n") { bodyJson = bodyJson.replacingOccurrences(of: "\n", with: "") }
+        // JSONSerialization 已是紧凑格式（无空格），PC 是带空格 → 手动补
+        // 逐键重建，模拟 python json.dumps(obj, ensure_ascii=False) 的输出：
+        let pyStyle = "{\"email\": \"\(cred.email)\", \"organization\": \"\(org)\", \"team\": \"\(team)\"}"
+        bodyJson = pyStyle
         let ts = String(Int(Date().timeIntervalSince1970))
         let nonce = (0..<32).map { _ in SmsConstants.randomAlnum() }.joined()
-        let msg = "\(ts):\(nonce):\(bodyUnescaped)"
+        let msg = "\(ts):\(nonce):\(bodyJson)"
         let digest = SM3.hashHex(msg)
         let sig = try SM2.sign(privateKeyHex: SmsConstants.sm2PrivateKey, digestHex: digest)
+        // 请求体用 PC 同款带空格串发送（服务端验签重算 msg 也用它）
+        let sendBody = pyStyle.data(using: .utf8)!
         let resp = try await api("/api/query/aigateway/user/api/v2/external/key/get-or-create",
-            body: bodyObj,
+            rawBody: sendBody,
             extraHeaders: ["x-auth-nonce": nonce, "x-auth-signature": sig, "x-auth-timestamp": ts])
         guard let code = resp["code"] as? Int, code == 200,
               let data = resp["data"] as? [String: Any], let key = data["key"] as? String else {

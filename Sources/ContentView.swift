@@ -45,7 +45,7 @@ struct EmptyStateView: View {
     }
 }
 
-// MARK: - 根：底部双页签（key / 模型）
+// MARK: - 根：底部三页签（key / 模型 / 短信登录）
 struct ContentView: View {
     @StateObject private var store = KeyStore()
 
@@ -55,6 +55,8 @@ struct ContentView: View {
                 .tabItem { Label("Key", systemImage: "key.horizontal") }
             ModelsListView(store: store)
                 .tabItem { Label("Model", systemImage: "list.bullet") }
+            SmsLoginView()
+                .tabItem { Label("SMS", systemImage: "message.badge") }
         }
         .environmentObject(store)
     }

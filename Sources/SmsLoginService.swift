@@ -1,0 +1,315 @@
+import Foundation
+import CryptoKit
+
+// MARK: - 移动云短信登录服务（对齐 PC zhanlu_toolbox_v2.py §1.55 移动云部分）
+// 四步：getAuthCode(RSA-A) → checkCode(AES-ECB 解密) → v1/login(HMAC-SHA1) → get-or-create(SM2)
+
+/// 移动云短信登录的常量与低层密码学（全部对齐 PC 端实现）
+enum SmsConstants {
+    static let host = "ecloud.10086.cn"
+    static let userAgent = "zhanlu/1.7.1"
+
+    // RSA 公钥 A：加密 phone/secret（PKCS1 v1.5）
+    static let pubkeyA = """
+    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnqiA2qP9BNvKw5DnVnrBVBhd+5gJDVn3mDemCfq/AN1cdaHV57hQo6R1ufp45mOkSwLaJcTE82zFKmgKoEAKwD1SR10rp0xJC7x3yvx2FbpEsiW9TeZlvJdri1BYKUMS8OP8ykjHSJoy0oMaV6e95R2rsu4DEH7JuA9+Bt0sOoLewvHx/fs1e28tH+928uUEKdLug+cv/XTKjLudpLjiSMPZU6EHFqrUhA9zmEasOMmg9Dj0j4sChBooCeCGnh/pYHJaosH5amhlSQ8FnEG0BQBrQbZ+qhRH4LYyqGYN8grDNeSnPj7vPDcwiEm++85i5AngZfEMnGWZg5jYDhO9+QIDAQAB
+    """
+
+    // RSA 公钥 B：加密 v1/login 的 authorization
+    static let pubkeyB = """
+    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAhxudxTewPgljUHEZHkusP7m3I+zA4/RGvuUMt6TtII/m4zwUOm/Y31zHBTmkCCt8k5vj9y+AmO0TsGmHooNQuMebakdmEWdcA5h7YAHHFbF2w5LcxIXjib08vgVpA+m3R5xPbLK+vfHe2aAX36b5nHReDNncY5vAl3U4CgIEBGPqyG67vJytRWqP+sfEdw5+m192Rf4SCGyiBzRmjiVlH3zeEBjdbOrkAnzKOVz6AHBl2q7LPLJKIzxjoAyhEp5qnDjHUFo5VZUgFwUOt83A/jbGMyzmjRoxBuvKcs9tBuorZyUwIsZN6E+rtQk2YqMPj4RkDsZ7LRmj6on8sN2rHQIDAQAB
+    """
+
+    // SM2 私钥（64 hex）= 浏览器长 sourceid
+    static let sm2PrivateKey = "8d6ee90b3c4d299ae5abd655dbc3547c110ae8aeff1de18b0df241f215f90748"
+}
+
+// MARK: - 错误
+enum SmsError: LocalizedError {
+    case http(Int, String)
+    case badResponse(String)
+    case crypto(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .http(let code, let body): return "HTTP \(code): \(body.prefix(200))"
+        case .badResponse(let m): return m
+        case .crypto(let m): return m
+        }
+    }
+}
+
+// MARK: - 凭证（checkCode 解密产物）
+struct SmsCredential {
+    var ak: String
+    var sk: String
+    var license: String
+    var email: String
+    var organization: String = "未配置"
+    var team: String = "未配置"
+}
+
+// MARK: - 服务
+enum SmsLoginService {
+
+    // MARK: 低层 HTTPS POST（每次新连接，与 PC _mobile_api 一致）
+    static func api(_ path: String, body: [String: Any]? = nil,
+                    extraHeaders: [String: String] = [:]) async throws -> [String: Any] {
+        guard let url = URL(string: "https://\(SmsConstants.host)\(path)") else {
+            throw SmsError.badResponse("URL 构造失败")
+        }
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        req.httpMethod = body == nil ? "GET" : "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(SmsConstants.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("zhanlu_ide", forHTTPHeaderField: "plugin_type")
+        req.setValue("1.7.1", forHTTPHeaderField: "plugin_version")
+        req.setValue(UUID().uuidString, forHTTPHeaderField: "request")
+        req.setValue("*/*", forHTTPHeaderField: "accept")
+        for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        if let b = body {
+            req.httpBody = try JSONSerialization.data(withJSONObject: b)
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else {
+            throw SmsError.http(code, String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw SmsError.badResponse("响应不是 JSON: \(String(data: data, encoding: .utf8)?.prefix(300) ?? "")")
+        }
+        return obj
+    }
+
+    // MARK: RSA PKCS1 v1.5 加密（SecKey 不支持加密用 PKCS1v1.5，手写 padding + rsaEncryptionRaw）
+    static func rsaEncryptPKCS1v15(pubkeyDER: Data, message: Data) throws -> String {
+        // 手写 padding：00 02 || PS(非零随机 ≥8字节) || 00 || message，总长 256（RSA-2048）
+        let k = 256
+        guard message.count <= k - 11 else { throw SmsError.crypto("明文过长") }
+        var ps = Data()
+        while ps.count < k - message.count - 3 {
+            let b = UInt8.random(in: 1...255)   // 非零
+            ps.append(b)
+        }
+        var padded = Data([0x00, 0x02]) + ps + Data([0x00]) + message
+        padded.removeFirst(0) // 保持前导 00
+        // SecKey 需要 DER 公钥
+        var err: Unmanaged<CFError>?
+        guard let secKey = SecKeyCreateWithData(pubkeyDER as CFData,
+                                                [kSecAttrKeyType: kSecAttrKeyTypeRSA,
+                                                 kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary,
+                                                &err) else {
+            throw SmsError.crypto("公钥解析失败: \(err?.takeRetainedValue().localizedDescription ?? "?")")
+        }
+        // rsaEncryptionRaw = 不带 padding 的原始 RSA 运算（我们自己 padding 好了）
+        guard let encrypted = SecKeyCreateEncryptedData(
+            secKey, .rsaEncryptionRaw, padded as CFData, &err) as Data? else {
+            throw SmsError.crypto("RSA 加密失败: \(err?.takeRetainedValue().localizedDescription ?? "?")")
+        }
+        return encrypted.base64EncodedString()
+    }
+
+    /// PEM/DER base64（无头尾行）→ SecKey 用的 DER Data
+    static func derFromBase64(_ b64: String) -> Data {
+        let clean = b64.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: " ", with: "")
+        return Data(base64Encoded: clean) ?? Data()
+    }
+
+    /// X.509 SubjectPublicKeyInfo（SPKI，即 PEM 头 PUBLIC KEY 的 DER）→ RSA 公钥裸模数/指数 DER
+    /// SecKeyCreateWithData 的 RSA 公钥格式 = PKCS#1（DER 序列 SEQUENCE(modulus, exponent)）
+    /// 我们手里的 base64 是 SPKI，需要剥掉外层 AlgorithmIdentifier
+    static func spkiToPKCS1(_ spki: Data) -> Data {
+        // SPKI: SEQUENCE { SEQUENCE(oid) BIT STRING(pkcs1) }
+        var data = spki
+        // 读外层 SEQUENCE 长度
+        func readTLV(_ d: Data, _ offset: inout Int) -> (tag: UInt8, content: Data) {
+            let tag = d[offset]; offset += 1
+            var len = Int(d[offset]); offset += 1
+            if len & 0x80 != 0 {
+                let n = len & 0x7f
+                len = 0
+                for _ in 0..<n { len = len << 8 | Int(d[offset]); offset += 1 }
+            }
+            return (tag, d.subdata(in: offset..<offset+len))
+        }
+        var off = 0
+        let outer = readTLV(data, &off)         // 外层 SEQUENCE
+        _ = outer
+        var off2 = off
+        let alg = readTLV(data, &off2)          // AlgorithmIdentifier（跳过）
+        _ = alg
+        let bitstr = readTLV(data, &off2)       // BIT STRING
+        // BIT STRING 第一个字节是未用位数（0）
+        return bitstr.content.dropFirst()
+    }
+
+    // MARK: AES-128-ECB + PKCS7 解密（CommonCrypto）
+    static func aesEcbDecrypt(key16: [UInt8], b64: String) throws -> String {
+        guard let ct = Data(base64Encoded: b64), !ct.isEmpty else {
+            throw SmsError.crypto("AES 密文 base64 无效")
+        }
+        let dataLen = ct.count
+        var out = Data(count: dataLen + 16)
+        var outLen = 0
+        let status = out.withUnsafeMutableBytes { ob -> OSStatus in
+            ct.withUnsafeBytes { cb in
+                key16.withUnsafeBufferPointer { kb in
+                    CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionECBMode), kb.baseAddress, 16,
+                            nil, cb.baseAddress, dataLen,
+                            ob.baseAddress, out.count, &outLen)
+                }
+            }
+        }
+        guard status == kCCSuccess else { throw SmsError.crypto("AES 解密失败 status=\(status)") }
+        var plain = out.prefix(outLen)
+        // PKCS7 unpad
+        guard let pad = plain.last, (1...16).contains(Int(pad)) else {
+            throw SmsError.crypto("PKCS7 padding 无效")
+        }
+        plain.removeLast(Int(pad))
+        guard let s = String(data: plain, encoding: .utf8) else {
+            throw SmsError.crypto("解密结果非 UTF-8")
+        }
+        return s
+    }
+
+    // MARK: SHA256 hex（canonical 摘要用）
+    static func sha256Hex(_ s: String) -> String {
+        SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: HMAC-SHA1 hex
+    static func hmacSha1Hex(key: String, data: String) -> String {
+        HMAC<Insecure.SHA1>.authenticationCode(Data(data.utf8),
+            using: SymmetricKey(data: Data(key.utf8)))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: URL 编码（对齐 PC _urlquote(safe='')：严格编码，含:/=等）
+    static func urlQuote(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "_.-~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    // MARK: ① 发码
+    static func sendCode(phone: String) async throws -> String {
+        let secret = (0..<8).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+        let phoneEnc = try rsaEncryptPKCS1v15(
+            pubkeyDER: spkiToPKCS1(derFromBase64(SmsConstants.pubkeyA)),
+            message: Data(phone.utf8))
+        let secretEnc = try rsaEncryptPKCS1v15(
+            pubkeyDER: spkiToPKCS1(derFromBase64(SmsConstants.pubkeyA)),
+            message: Data(secret.utf8))
+        let resp = try await api("/api/query/acepilot-h5/manager/code/getAuthCode",
+            body: ["telephone": phoneEnc, "secret": secretEnc, "supportEcloudSpace": true])
+        guard let state = resp["state"] as? String, state.lowercased() == "ok" else {
+            throw SmsError.badResponse("发码失败: \(String(describing: resp).prefix(300))")
+        }
+        return secret
+    }
+
+    // MARK: ② 验码 + AES 解密凭证
+    static func checkCode(phone: String, code: String, secret: String) async throws -> SmsCredential {
+        let phoneEnc = try rsaEncryptPKCS1v15(
+            pubkeyDER: spkiToPKCS1(derFromBase64(SmsConstants.pubkeyA)),
+            message: Data(phone.utf8))
+        let resp = try await api("/api/query/acepilot-h5/manager/code/checkCode",
+            body: ["telephone": phoneEnc, "code": code])
+        guard let b = resp["body"] as? [String: Any], b["ak"] != nil else {
+            throw SmsError.badResponse("验证码校验失败: \(String(describing: resp).prefix(300))")
+        }
+        let key16 = Array(secret.utf8)
+        guard key16.count == 16 else { throw SmsError.crypto("secret 必须 16 字符") }
+        func dec(_ field: String) throws -> String {
+            guard let v = b[field] as? String else { return "" }
+            return try aesEcbDecrypt(key16: key16, b64: v)
+        }
+        var cred = SmsCredential(ak: try dec("ak"), sk: try dec("sk"),
+                                 license: try dec("license"), email: try dec("email"))
+        cred.organization = try dec("organization")
+        cred.team = try dec("team")
+        return cred
+    }
+
+    // MARK: ③ v1/login（RSA-B authorization + HMAC-SHA1 Signature）
+    static func v1Login(_ cred: SmsCredential) async throws -> (organization: String, team: String) {
+        let nonce = UUID().uuidString
+        let ts = ISO8601Local().now()
+        let auth = try rsaEncryptPKCS1v15(
+            pubkeyDER: spkiToPKCS1(derFromBase64(SmsConstants.pubkeyB)),
+            message: Data("\(Int(Date().timeIntervalSince1970 * 1000)):\(cred.license)".utf8))
+        let canonical = "AccessKey=\(cred.ak)&SignatureMethod=HmacSHA1&SignatureNonce=\(nonce)"
+            + "&SignatureVersion=V2.0&Timestamp=\(urlQuote(ts))"
+            + "&Version=2016-12-05&authorization=\(urlQuote(auth))"
+        let digest = sha256Hex(canonical)
+        let hmacData = "POST\n%2Fapi%2Facepilot%2Fzhanlu%2Fv1%2Flogin\n" + digest
+        let sig = hmacSha1Hex(key: "BC_SIGNATURE&" + cred.sk, data: hmacData)
+        let transport = "AccessKey=\(cred.ak)&SignatureMethod=HmacSHA1&SignatureNonce=\(nonce)"
+            + "&SignatureVersion=V2.0&Timestamp=\(ts)&Version=2016-12-05"
+            + "&authorization=\(urlQuote(auth))&Signature=\(sig)"
+        let resp = try await api("/api/acepilot/zhanlu/v1/login?" + transport, body: nil)
+        guard let state = resp["state"] as? String, state.lowercased() == "ok" else {
+            throw SmsError.badResponse("v1/login 失败: \(String(describing: resp).prefix(300))")
+        }
+        let body = resp["body"] as? [String: Any] ?? [:]
+        let org = body["organization"] as? String ?? "未配置"
+        let team = body["team"] as? String ?? "未配置"
+        return (org, team)
+    }
+
+    // MARK: ④ get-or-create（SM2 签名）
+    static func getOrCreate(_ cred: SmsCredential, org: String, team: String) async throws -> String {
+        let bodyObj: [String: Any] = ["email": cred.email, "organization": org, "team": team]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj)
+        let bodyJson = String(data: bodyData, encoding: .utf8) ?? "{}"
+        // 关键：与 PC 一致，中文不转义（ensure_ascii=False）→ 重新组 JSON 串
+        let bodyUnescaped = bodyJson
+        let ts = String(Int(Date().timeIntervalSince1970))
+        let nonce = (0..<32).map { _ in SmsConstants.randomAlnum() }.joined()
+        let msg = "\(ts):\(nonce):\(bodyUnescaped)"
+        let digest = SM3.hash(msg)
+        let sig = try SM2.sign(privateKeyHex: SmsConstants.sm2PrivateKey, digest: digest)
+        let resp = try await api("/api/query/aigateway/user/api/v2/external/key/get-or-create",
+            body: bodyObj,
+            extraHeaders: ["x-auth-nonce": nonce, "x-auth-signature": sig, "x-auth-timestamp": ts])
+        guard let code = resp["code"] as? Int, code == 200,
+              let data = resp["data"] as? [String: Any], let key = data["key"] as? String else {
+            throw SmsError.badResponse("get-or-create 失败: \(String(describing: resp).prefix(300))")
+        }
+        return key
+    }
+
+    // MARK: 完整链（验码成功后自动跑 ③④）
+    static func finishLogin(_ cred: SmsCredential, phone: String) async throws -> String {
+        // loginSpaces（失败不阻断，与 PC 一致）
+        _ = try? await api("/api/query/acepilot-h5/manager/code/loginSpaces",
+            body: ["telephone": (try? rsaEncryptPKCS1v15(
+                pubkeyDER: spkiToPKCS1(derFromBase64(SmsConstants.pubkeyA)),
+                message: Data(phone.utf8))) ?? ""])
+        let (org, team) = try await v1Login(cred)
+        var c = cred
+        if org != "未配置" { c.organization = org }
+        if team != "未配置" { c.team = team }
+        return try await getOrCreate(c, org: c.organization, team: c.team)
+    }
+}
+
+// MARK: - 辅助
+extension SmsConstants {
+    static let alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    static func randomAlnum() -> String {
+        String(alnum.randomElement()!)
+    }
+}
+
+/// 本地时区 ISO8601（yyyy-MM-dd'T'HH:mm:ss'Z'，与 PC time.strftime 一致——
+/// 注意 PC 用本地时间却标 Z，服务端容忍；保持同款行为）
+enum ISO8601Local {
+    static func now() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        f.timeZone = TimeZone.current
+        return f.string(from: Date())
+    }
+}

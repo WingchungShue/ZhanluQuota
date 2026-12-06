@@ -286,8 +286,8 @@ enum SmsLoginService {
         // 请求体用 PC 同款带空格串发送（服务端验签重算 msg 也用它）
         let sendBody = pyStyle.data(using: .utf8)!
         let resp = try await api("/api/query/aigateway/user/api/v2/external/key/get-or-create",
-            rawBody: sendBody,
-            extraHeaders: ["x-auth-nonce": nonce, "x-auth-signature": sig, "x-auth-timestamp": ts])
+            extraHeaders: ["x-auth-nonce": nonce, "x-auth-signature": sig, "x-auth-timestamp": ts],
+            rawBody: sendBody)
         guard let code = resp["code"] as? Int, code == 200,
               let data = resp["data"] as? [String: Any], let key = data["key"] as? String else {
             throw SmsError.badResponse("get-or-create 失败: \(String(describing: resp).prefix(300))")

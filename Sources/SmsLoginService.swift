@@ -149,15 +149,18 @@ enum SmsLoginService {
             throw SmsError.crypto("AES 密文 base64 无效")
         }
         let dataLen = ct.count
-        var out = Data(count: dataLen + 16)
+        let outCapacity = dataLen + 16
+        var out = Data(count: outCapacity)
         var outLen = 0
-        let status = out.withUnsafeMutableBytes { ob -> OSStatus in
-            ct.withUnsafeBytes { cb in
-                key16.withUnsafeBufferPointer { kb in
+        // 注意排他访问：闭包里捕获 out 的指针引用会与外部读写冲突，
+        // 先拷贝出长度，闭包内只操作指针
+        let status = out.withUnsafeMutableBytes { (ob: UnsafeMutableRawBufferPointer) -> OSStatus in
+            ct.withUnsafeBytes { (cb: UnsafeRawBufferPointer) -> OSStatus in
+                key16.withUnsafeBufferPointer { kb -> OSStatus in
                     CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
                             CCOptions(kCCOptionECBMode), kb.baseAddress, 16,
                             nil, cb.baseAddress, dataLen,
-                            ob.baseAddress, out.count, &outLen)
+                            ob.baseAddress, outCapacity, &outLen)
                 }
             }
         }

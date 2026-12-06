@@ -239,7 +239,7 @@ enum SmsLoginService {
 
     // MARK: ③ v1/login（RSA-B authorization + HMAC-SHA1 Signature）
     static func v1Login(_ cred: SmsCredential) async throws -> (organization: String, team: String) {
-        let nonce = UUID().uuidString
+        let nonce = UUID().uuidString.lowercased()
         let ts = ISO8601Local.now()
         let auth = try rsaEncryptPKCS1v15(
             pubkeyDER: spkiToPKCS1(derFromBase64(SmsConstants.pubkeyB)),
@@ -253,7 +253,7 @@ enum SmsLoginService {
         let transport = "AccessKey=\(cred.ak)&SignatureMethod=HmacSHA1&SignatureNonce=\(nonce)"
             + "&SignatureVersion=V2.0&Timestamp=\(ts)&Version=2016-12-05"
             + "&authorization=\(urlQuote(auth))&Signature=\(sig)"
-        let resp = try await api("/api/acepilot/zhanlu/v1/login?" + transport, body: nil)
+        let resp = try await api("/api/acepilot/zhanlu/v1/login?" + transport, body: [:])
         guard let state = resp["state"] as? String, state.lowercased() == "ok" else {
             throw SmsError.badResponse("v1/login 失败: \(String(describing: resp).prefix(300))")
         }

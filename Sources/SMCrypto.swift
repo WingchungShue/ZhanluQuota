@@ -104,7 +104,9 @@ enum SM2 {
             let kg = scalarMul(g, k)
             var r = e.modAdd(kg.x, modulus: n)
             if r.isZero { continue }
-            let s = (k + r).modSub(n, modulus: n).modMul(d.modInversePrime(n), modulus: n)
+            // gmssl 特有 S 公式（非标准 SM2！）：S = ((d+1)^-1 * (k+R) - R) mod n
+            let d1 = (d + U256.one).modInversePrime(n)
+            let s = (k + r).modMul(d1, modulus: n).modSub(r, modulus: n)
             if s.isZero { continue }
             return r.hexString + s.hexString
         }

@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import CommonCrypto
 
 // MARK: - 移动云短信登录服务（对齐 PC zhanlu_toolbox_v2.py §1.55 移动云部分）
 // 四步：getAuthCode(RSA-A) → checkCode(AES-ECB 解密) → v1/login(HMAC-SHA1) → get-or-create(SM2)
@@ -178,11 +179,12 @@ enum SmsLoginService {
         SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: HMAC-SHA1 hex
+    // MARK: HMAC-SHA1 hex（CommonCrypto CCHmac，无 CryptoKit 版本差异）
     static func hmacSha1Hex(key: String, data: String) -> String {
-        HMAC<Insecure.SHA1>.authenticationCode(Data(data.utf8),
-            using: SymmetricKey(data: Data(key.utf8)))
-            .map { String(format: "%02x", $0) }.joined()
+        var mac = [UInt8](repeating: 0, count: 20)   // SHA1 = 20 字节
+        CCHmac(CCHmacAlgorithm(kCCHmacAlgSHA1), key, key.utf8.count,
+               data, data.utf8.count, &mac)
+        return mac.map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: URL 编码（对齐 PC _urlquote(safe='')：严格编码，含:/=等）
@@ -235,7 +237,7 @@ enum SmsLoginService {
     // MARK: ③ v1/login（RSA-B authorization + HMAC-SHA1 Signature）
     static func v1Login(_ cred: SmsCredential) async throws -> (organization: String, team: String) {
         let nonce = UUID().uuidString
-        let ts = ISO8601Local().now()
+        let ts = ISO8601Local.now()
         let auth = try rsaEncryptPKCS1v15(
             pubkeyDER: spkiToPKCS1(derFromBase64(SmsConstants.pubkeyB)),
             message: Data("\(Int(Date().timeIntervalSince1970 * 1000)):\(cred.license)".utf8))
@@ -268,8 +270,8 @@ enum SmsLoginService {
         let ts = String(Int(Date().timeIntervalSince1970))
         let nonce = (0..<32).map { _ in SmsConstants.randomAlnum() }.joined()
         let msg = "\(ts):\(nonce):\(bodyUnescaped)"
-        let digest = SM3.hash(msg)
-        let sig = try SM2.sign(privateKeyHex: SmsConstants.sm2PrivateKey, digest: digest)
+        let digest = SM3.hashHex(msg)
+        let sig = try SM2.sign(privateKeyHex: SmsConstants.sm2PrivateKey, digestHex: digest)
         let resp = try await api("/api/query/aigateway/user/api/v2/external/key/get-or-create",
             body: bodyObj,
             extraHeaders: ["x-auth-nonce": nonce, "x-auth-signature": sig, "x-auth-timestamp": ts])

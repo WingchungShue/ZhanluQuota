@@ -187,6 +187,7 @@ struct U256: Comparable, Equatable {
         }
         return false
     }
+    static let one = U256([1, 0, 0, 0, 0, 0, 0, 0])
     static let three = U256([3, 0, 0, 0, 0, 0, 0, 0])
 
     /// 加法（模 2^256 截断）
